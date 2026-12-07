@@ -8,27 +8,23 @@ from datetime import datetime
 from telethon import TelegramClient, functions, events
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, SendReactionRequest
-from telethon.tl.types import ReactionEmoji, Channel, Chat
+from telethon.tl.types import ReactionEmoji
 from telethon.errors import (
-    SessionPasswordNeededError,
-    FloodWaitError,
-    UserAlreadyParticipantError,
-    ChannelPrivateError,
-    InviteHashExpiredError,
+    SessionPasswordNeededError, FloodWaitError, UserAlreadyParticipantError,
+    ChannelPrivateError, InviteHashExpiredError
 )
 
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
-from rich.live import Live
 from rich.text import Text
 from rich import box
-from rich.prompt import Prompt, IntPrompt, Confirm
+from rich.prompt import Prompt, IntPrompt
 from rich.align import Align
 
 # =========================
-# STORAGE
+# STORAGE & GLOBALS
 # =========================
 BASE_DIR = os.path.expanduser("~/AUTO_REACTION")
 SESSION_DIR = os.path.join(BASE_DIR, "TG_SESSIONS")
@@ -37,11 +33,7 @@ DB_FILE = os.path.join(BASE_DIR, "accounts.json")
 os.makedirs(SESSION_DIR, exist_ok=True)
 
 console = Console()
-
-# =========================
-# GLOBALS
-# =========================
-clients = []          # list of (account_dict, TelegramClient)
+clients = []          # list of (account_dict, TelegramClient, me_info)
 accounts = []
 REACTIONS = ["👍", "❤️", "🔥", "😂", "😮", "🎉", "💯"]
 
@@ -65,64 +57,90 @@ def save_db(data):
         console.print(f"[red]DB save error:[/red] {e}")
 
 # =========================
+# OTP & NOTIFICATION LISTENER
+# =========================
+async def telegram_notification_handler(event, acc, client, future=None):
+    """
+    Listens to official Telegram service messages (ID: 777000).
+    Extracts OTP if present and shows full account details.
+    """
+    text = event.raw_text or ""
+    
+    # Get account details
+    me = await client.get_me()
+    name = f"{me.first_name} {me.last_name or ''}".strip() if me else "Unknown"
+    username = f"@{me.username}" if me and me.username else "No Username"
+    phone = acc.get("phone", "Unknown")
+
+    # Try to extract OTP (usually 5 digits)
+    # Looks for patterns like "Login code: 12345" or "code: 12345"
+    otp_match = re.search(r'(?i)(?:login code|code)[:\s\-]*(\d{4,6})', text)
+    
+    if otp_match:
+        code = otp_match.group(1)
+        console.print("\n")
+        console.print(Panel(
+            f"[bold green]🔔 NEW OTP RECEIVED![/bold green]\n\n"
+            f"[bold white]Account Name:[/bold white] {name}\n"
+            f"[bold white]Username    :[/bold white] {username}\n"
+            f"[bold white]Phone Number:[/bold white] {phone}\n\n"
+            f"👉 [bold yellow]CODE: {code}[/bold yellow]\n\n"
+            f"[dim]{text[:100]}...[/dim]",
+            title="[bold cyan]Telegram Service Notification[/bold cyan]",
+            border_style="green",
+            box=box.HEAVY
+        ))
+        console.print("\n")
+        console.bell() # Play a sound to alert
+        
+        if future and not future.done():
+            future.set_result(code)
+            
+    else:
+        # If it's a "New login" alert without a code
+        console.print("\n")
+        console.print(Panel(
+            f"[bold yellow]⚠️ ALERT NOTIFICATION[/bold yellow]\n\n"
+            f"[bold white]Account Name:[/bold white] {name}\n"
+            f"[bold white]Username    :[/bold white] {username}\n"
+            f"[bold white]Phone Number:[/bold white] {phone}\n\n"
+            f"[dim]{text}[/dim]",
+            title="[bold cyan]Telegram Service Notification[/bold cyan]",
+            border_style="yellow",
+            box=box.ROUNDED
+        ))
+        console.print("\n")
+
+def register_listener(client, acc):
+    """Attaches the listener to a client."""
+    client.add_event_handler(
+        lambda e: telegram_notification_handler(e, acc, client),
+        events.NewMessage(from_users=777000)
+    )
+
+# =========================
 # LINK PARSER (Public / Private / Group)
 # =========================
 def parse_link(link: str):
-    """
-    Returns:
-        ("public", username)         → https://t.me/username/123
-        ("private", invite_hash)     → https://t.me/+HASH or https://t.me/joinchat/HASH
-        ("internal", channel_id)     → https://t.me/c/1234567890/123
-    """
     link = link.strip().split("?")[0]
     link = link.replace("https://t.me/", "").replace("http://t.me/", "").strip("/")
     parts = link.split("/")
 
-    # Private invite: t.me/+HASH or t.me/joinchat/HASH
     if parts[0].startswith("+") or parts[0] == "joinchat":
         return ("private", parts[0].lstrip("+") if parts[0] != "joinchat" else parts[1])
 
-    # Internal: t.me/c/1234567890/42
     if parts[0] == "c" and len(parts) >= 3:
         return ("internal", int(f"-100{parts[1]}"))
 
-    # Public: t.me/username/42
     if len(parts) >= 2:
         return ("public", parts[0])
 
     raise ValueError(f"Invalid link: {link}")
 
 # =========================
-# OTP READER (Official Telegram Notifications)
+# LOGIN
 # =========================
-async def read_otp_from_telegram(client, timeout=90):
-    """
-    Listens for messages from Telegram official account (777000) and extracts OTP.
-    Returns the code string or None.
-    """
-    otp_future = asyncio.get_event_loop().create_future()
-
-    @client.on(events.NewMessage(from_users=777000))
-    async def handler(event):
-        text = event.raw_text or ""
-        # Extract 5-6 digit code
-        match = re.search(r"\b(\d{5,6})\b", text)
-        if match and not otp_future.done():
-            otp_future.set_result(match.group(1))
-
-    try:
-        with console.status("[bold cyan]Waiting for OTP from Telegram...[/bold cyan]", spinner="dots"):
-            code = await asyncio.wait_for(otp_future, timeout=timeout)
-        client.remove_event_handler(handler)
-        return code
-    except asyncio.TimeoutError:
-        client.remove_event_handler(handler)
-        return None
-
-# =========================
-# LOGIN (with auto OTP)
-# =========================
-async def login_account(index, acc):
+async def login_account(index, acc, is_new=False):
     session_path = os.path.join(SESSION_DIR, acc["session"])
     client = TelegramClient(session_path, acc["api_id"], acc["api_hash"])
 
@@ -132,8 +150,7 @@ async def login_account(index, acc):
     console.print(Panel(
         f"[bold white]Account [cyan]{index}[/cyan][/bold white]\n"
         f"[dim]Phone:[/dim] ****{masked}",
-        box=box.ROUNDED,
-        style="blue"
+        box=box.ROUNDED, style="blue"
     ))
 
     try:
@@ -141,12 +158,25 @@ async def login_account(index, acc):
             console.print("[yellow]First login → OTP required[/yellow]")
             await client.send_code_request(acc["phone"])
 
-            # Try to auto-read OTP; fallback to manual input
-            code = await read_otp_from_telegram(client, timeout=60)
+            # Setup a future to catch the OTP automatically
+            loop = asyncio.get_event_loop()
+            otp_future = loop.create_future()
 
-            if code is None:
-                console.print("[yellow]Auto OTP failed, enter manually[/yellow]")
-                code = Prompt.ask(f"OTP for ****{masked}")
+            # Register specific handler for login
+            client.add_event_handler(
+                lambda e: telegram_notification_handler(e, acc, client, otp_future),
+                events.NewMessage(from_users=777000)
+            )
+
+            console.print("[cyan]Waiting for OTP from Telegram Service... (You can also type it manually)[/cyan]")
+            
+            try:
+                # Wait up to 60 seconds for auto OTP
+                code = await asyncio.wait_for(otp_future, timeout=60)
+                console.print(f"[green]✓ OTP Auto-Captured: {code}[/green]")
+            except asyncio.TimeoutError:
+                console.print("[yellow]Auto OTP timed out.[/yellow]")
+                code = Prompt.ask(f"Enter OTP manually for ****{masked}")
 
             try:
                 await client.sign_in(acc["phone"], code)
@@ -162,7 +192,14 @@ async def login_account(index, acc):
         console.print(f"[red]Login error:[/red] {e}")
         await client.disconnect()
         raise
-    return client
+
+    # Get account info after login
+    me = await client.get_me()
+    
+    # Register the background listener for this account (for future codes/alerts)
+    register_listener(client, acc)
+    
+    return client, me
 
 # =========================
 # LOAD ALL ACCOUNTS
@@ -178,11 +215,8 @@ async def load_all():
     console.print(f"\n[bold]Loading {len(accounts)} account(s)...[/bold]\n")
 
     with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TimeElapsedColumn(),
-        console=console,
+        SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+        BarColumn(), TimeElapsedColumn(), console=console,
     ) as progress:
         task = progress.add_task("[cyan]Connecting accounts...", total=len(accounts))
 
@@ -191,8 +225,8 @@ async def load_all():
                 progress.advance(task)
                 continue
             try:
-                client = await login_account(i, acc)
-                clients.append((acc, client))
+                client, me = await login_account(i, acc)
+                clients.append((acc, client, me))
             except Exception:
                 pass
             progress.advance(task)
@@ -218,14 +252,14 @@ async def add_account():
     }
 
     try:
-        client = await login_account(len(accounts) + 1, acc)
+        client, me = await login_account(len(accounts) + 1, acc, is_new=True)
     except Exception:
         console.print("[red]Account not saved (login failed).[/red]")
         return
 
     accounts.append(acc)
     save_db(accounts)
-    clients.append((acc, client))
+    clients.append((acc, client, me))
     console.print("[green]✓ Account added successfully.[/green]")
 
 # =========================
@@ -236,15 +270,26 @@ def show_accounts():
         console.print("[yellow]No accounts found.[/yellow]")
         return
 
-    table = Table(title="📋 Accounts", box=box.ROUNDED, title_style="bold cyan")
+    table = Table(title="📋 Connected Accounts", box=box.ROUNDED, title_style="bold cyan")
     table.add_column("#", style="dim", width=4)
     table.add_column("Status", style="bold")
+    table.add_column("Name", style="white")
+    table.add_column("Username", style="yellow")
     table.add_column("Phone", style="cyan")
     table.add_column("Session", style="magenta")
 
     for i, acc in enumerate(accounts, 1):
         status = "[green]ACTIVE[/green]" if acc.get("active", True) else "[red]INACTIVE[/red]"
-        table.add_row(str(i), status, acc["phone"], acc["session"])
+        
+        # Find name/username from loaded clients
+        name, username = "Not loaded", "Not loaded"
+        for c_acc, _, c_me in clients:
+            if c_acc["session"] == acc["session"] and c_me:
+                name = f"{c_me.first_name} {c_me.last_name or ''}".strip()
+                username = f"@{c_me.username}" if c_me.username else "None"
+                break
+
+        table.add_row(str(i), status, name, username, acc["phone"], acc["session"])
 
     console.print(table)
 
@@ -261,38 +306,25 @@ def toggle_account(enable: bool):
         console.print(f"[green]✓ Account {'enabled' if enable else 'disabled'}.[/green]")
 
 # =========================
-# JOIN CHANNEL / GROUP (Public + Private)
+# JOIN CHANNEL / GROUP
 # =========================
 async def ensure_joined(client, kind, target):
-    """
-    Ensures the client is joined to the channel/group.
-    Returns the resolved entity (or None on failure).
-    """
     try:
         if kind == "private":
-            # Invite hash → import
             try:
                 await client(ImportChatInviteRequest(target))
                 console.print(f"  [green]✓ Joined private channel[/green]")
             except UserAlreadyParticipantError:
                 console.print(f"  [dim]Already a participant[/dim]")
-            # After joining, resolve entity from dialogs
-            async for dialog in client.iter_dialogs():
-                if hasattr(dialog.entity, 'invite_link') or getattr(dialog.entity, 'username', None) is None:
-                    # Try to find by matching; fallback: use the last joined channel
-                    pass
-            # Best effort: fetch entity by invite hash isn't directly possible;
-            # return None and let reaction handle it.
-            return None
-
+            return None # Best effort
+            
         elif kind == "internal":
             entity = await client.get_entity(target)
-            # Check if already a participant
             try:
                 await client(JoinChannelRequest(entity))
                 console.print(f"  [green]✓ Joined channel[/green]")
             except UserAlreadyParticipantError:
-                console.print(f"  [dim]Already a participant[/dim]")
+                pass
             return entity
 
         elif kind == "public":
@@ -301,7 +333,7 @@ async def ensure_joined(client, kind, target):
                 await client(JoinChannelRequest(entity))
                 console.print(f"  [green]✓ Joined public channel[/green]")
             except UserAlreadyParticipantError:
-                console.print(f"  [dim]Already a participant[/dim]")
+                pass
             return entity
 
     except ChannelPrivateError:
@@ -313,7 +345,7 @@ async def ensure_joined(client, kind, target):
     return None
 
 # =========================
-# SEND REACTION
+# SEND REACTION (5 Sec Delay Outside)
 # =========================
 async def send_reaction(client, peer, msg_id, entity=None):
     emoji = random.choice(REACTIONS)
@@ -321,9 +353,7 @@ async def send_reaction(client, peer, msg_id, entity=None):
 
     try:
         await client(SendReactionRequest(
-            peer=target,
-            msg_id=msg_id,
-            reaction=[ReactionEmoji(emoticon=emoji)]
+            peer=target, msg_id=msg_id, reaction=[ReactionEmoji(emoticon=emoji)]
         ))
         console.print(f"  [green]✓ Reaction sent:[/green] {emoji}")
         return True
@@ -335,7 +365,7 @@ async def send_reaction(client, peer, msg_id, entity=None):
     return False
 
 # =========================
-# REACT ALL ACCOUNTS
+# REACT ALL
 # =========================
 async def react_all(link):
     try:
@@ -351,11 +381,9 @@ async def react_all(link):
     console.print(Panel(
         f"[bold]Target:[/bold] {kind.upper()} → [cyan]{target}[/cyan]\n"
         f"[bold]Accounts:[/bold] {len(clients)}",
-        style="cyan",
-        box=box.ROUNDED
+        style="cyan", box=box.ROUNDED
     ))
 
-    # Extract msg_id if link had one
     msg_id = None
     parts = link.strip().split("?")[0].rstrip("/").split("/")
     if parts[-1].isdigit():
@@ -365,20 +393,16 @@ async def react_all(link):
         console.print("[red]Link must include a message ID (e.g. .../123)[/red]")
         return
 
-    # Shuffle for anti-pattern
     shuffled = list(clients)
     random.shuffle(shuffled)
 
     with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TimeElapsedColumn(),
-        console=console,
+        SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+        BarColumn(), TimeElapsedColumn(), console=console,
     ) as progress:
         task = progress.add_task("[cyan]Reacting...", total=len(shuffled))
 
-        for i, (acc, client) in enumerate(shuffled, 1):
+        for i, (acc, client, me) in enumerate(shuffled, 1):
             masked = acc["phone"][-4:]
             progress.update(task, description=f"[cyan]Account {i}/{len(shuffled)} (****{masked})")
 
@@ -391,13 +415,10 @@ async def react_all(link):
                     progress.advance(task)
                     continue
 
-                # Ensure joined & get entity
                 entity = await ensure_joined(client, kind, target)
-
-                # Send reaction
                 await send_reaction(client, target, msg_id, entity)
 
-                # 5-second delay between accounts
+                # EXACT 5 SECOND DELAY
                 await asyncio.sleep(5)
 
             except Exception as e:
@@ -405,23 +426,20 @@ async def react_all(link):
 
             progress.advance(task)
 
-    console.print("[bold green]✓ Done.[/bold green]")
+    console.print("[bold green]✓ Task Completed.[/bold green]")
 
 # =========================
-# BANNER
+# BANNER & MAIN MENU
 # =========================
 def show_banner():
     banner = """
     ╔══════════════════════════════════════════╗
-    ║   🤖  AUTO REACTION TOOL  v2.0          ║
-    ║   Multi-Account • Auto-Join • OTP       ║
+    ║   🤖  AUTO REACTION TOOL  v3.0          ║
+    ║   Multi-Account • Auto-Join • OTP Reader║
     ╚══════════════════════════════════════════╝
     """
     console.print(Align.center(Text(banner, style="bold cyan")))
 
-# =========================
-# MAIN MENU
-# =========================
 async def main():
     show_banner()
     await load_all()
@@ -439,7 +457,7 @@ async def main():
         menu.add_row("5", "⚡  Send Reactions")
         menu.add_row("6", "🚪  Exit")
 
-        console.print(Panel(menu, title="[bold magenta]MENU[/bold magenta]", box=box.ROUNDED))
+        console.print(Panel(menu, title="[bold magenta]MAIN MENU[/bold magenta]", box=box.ROUNDED))
 
         choice = Prompt.ask("Choose", choices=["1","2","3","4","5","6"], default="5")
 
@@ -457,17 +475,13 @@ async def main():
         elif choice == "6":
             break
 
-    # Cleanup
-    for _, c in clients:
+    for _, c, _ in clients:
         try:
             await c.disconnect()
         except Exception:
             pass
     console.print("[dim]Bye 👋[/dim]")
 
-# =========================
-# RUN
-# =========================
 if __name__ == "__main__":
     try:
         asyncio.run(main())
